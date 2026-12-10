@@ -8,7 +8,9 @@
     body { max-width: 40rem; margin: 2rem auto; padding: 0 1rem; font: 1rem/1.5 system-ui, sans-serif; }
     textarea { box-sizing: border-box; display: block; width: 100%; margin: .5rem 0; padding: .5rem; font: inherit; }
     button { padding: .4rem .8rem; font: inherit; }
-    pre { white-space: pre-wrap; }
+    #status:empty { display: none; }
+    #status { margin: 1rem 0; padding: .6rem .8rem; border-left: 4px solid #6b7280; background: #f3f4f6; }
+    #status.warn { border-color: #d97706; background: #fffbeb; }
   </style>
 </head>
 <body>
@@ -18,18 +20,88 @@
     <textarea id="message" rows="4"></textarea>
     <button type="submit">Разобрать заявку</button>
   </form>
-  <pre id="result" aria-live="polite"></pre>
+
+  <p id="status" role="status" aria-live="polite"></p>
+
+  <section id="result" hidden>
+    <p><strong>Тема:</strong> <span id="topic"></span></p>
+    <label for="draft">Черновик ответа — проверьте и поправьте перед отправкой</label>
+    <textarea id="draft" rows="5"></textarea>
+  </section>
+
   <script type="module">
+    const TOPIC_LABELS = { delivery: "Доставка", pricing: "Цены", other: "Другое" };
+    const MESSAGES = {
+      loading: "Разбираю заявку…",
+      empty: "Введите текст заявки.",
+      manual: "AI не смог разобрать эту заявку. Разберите её вручную: определите тему и напишите ответ сами.",
+      failed: "Сервис разбора сейчас недоступен. Разберите заявку вручную.",
+    };
+
     const form = document.querySelector("form");
+    const message = document.querySelector("#message");
+    const status = document.querySelector("#status");
     const result = document.querySelector("#result");
+    const topic = document.querySelector("#topic");
+    const draft = document.querySelector("#draft");
+
+    let latest = 0;        // номер последнего запроса: ответы на старые игнорируем
+    let inFlight = null;   // AbortController последнего запроса
+
+    function showStatus(text, kind = "") {
+      status.textContent = text;
+      status.className = kind;
+    }
+
+    function clearResult() {
+      topic.textContent = "";
+      draft.value = "";
+      result.hidden = true;
+    }
+
+    function showReady(data) {
+      topic.textContent = TOPIC_LABELS[data.topic] ?? data.topic;
+      draft.value = data.draft;
+      result.hidden = false;
+      showStatus("");
+    }
+
     form.addEventListener("submit", async (event) => {
       event.preventDefault();
-      const reply = await fetch("/api/triage", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ text: document.querySelector("#message").value }),
-      });
-      result.textContent = JSON.stringify(await reply.json(), null, 2);
+      // Старый черновик убираем сразу: он относится к прошлой заявке.
+      clearResult();
+      inFlight?.abort();
+      const seq = ++latest;
+
+      const text = message.value;
+      if (text.trim() === "") {
+        showStatus(MESSAGES.empty, "warn");
+        return;
+      }
+
+      const controller = new AbortController();
+      inFlight = controller;
+      showStatus(MESSAGES.loading);
+
+      let data;
+      try {
+        const reply = await fetch("/api/triage", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ text }),
+          signal: controller.signal,
+        });
+        data = await reply.json();
+      } catch {
+        if (seq === latest) showStatus(MESSAGES.failed, "warn");
+        return;
+      }
+      if (seq !== latest) return;
+
+      if (data.status === "ready") showReady(data);
+      else if (data.status === "invalid_input") showStatus(MESSAGES.empty, "warn");
+      else if (data.status === "manual_review") showStatus(MESSAGES.manual, "warn");
+      else showStatus(MESSAGES.failed, "warn");
     });
   </script>
 </body>
